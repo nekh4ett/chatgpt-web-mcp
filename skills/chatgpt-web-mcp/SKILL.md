@@ -30,17 +30,23 @@ description: Install, check and use ChatGPT Web MCP — a server that sends a pr
 - `chatgpt_models` — the model slugs of this account. Pass one as `model`, or leave `auto`.
 - `chatgpt_send` with `text` starts a new chat and returns the answer, the chat's URL and its `conversation_id`.
   Keep the id for follow-ups and pass it as `conversation` to continue the same chat.
+- Show ChatGPT something: pass absolute paths in `files`. Images (png, jpg, gif, webp) are seen by the model;
+  other files (pdf, md, txt, csv, docx, …) go as documents.
+- Get images back: pass `download_dir` (an absolute directory) to `chatgpt_send`, or call `chatgpt_download` with
+  the `conversation` afterwards. Both return the saved paths; open a path to look at the image. `chatgpt_download`
+  with a `file_id` from `chatgpt_read` fetches one file from an older message.
 - `chatgpt_check` with `conversation` confirms the chat is reachable and shows its last message. It sends nothing.
 - `chatgpt_read` with `conversation` returns the last messages of a chat (`limit`, default 6), also for chats the
   user started in the browser.
 - Long answers: raise `timeout_seconds` (default 300, at most 1800). If a send times out, call `chatgpt_read` before
   sending again: the message may have landed.
-- The tools carry text. Ask for self-contained text, Markdown or HTML when you need an artifact back.
+- For a prototype or a document, ask for self-contained HTML or Markdown in the answer: files ChatGPT writes in
+  its code sandbox are not downloadable through these tools.
 
 ## Limits to tell the user about
 
 - Every send appears in their ChatGPT history and counts against their plan's limits.
-- No files, images or tool calling.
+- Attached files and generated images stay in their ChatGPT account like anything uploaded in the browser.
 - The server follows ChatGPT Web's own handshake. If ChatGPT changes it, sends fail with 403 until the server is
   updated; `chatgpt_read` usually keeps working.
 

@@ -1,6 +1,7 @@
 // ChatGPT Web over plain HTTP: no Chrome, no extension, no Desktop.
 // Auth = your own ChatGPT access token: CHATGPT_ACCESS_TOKEN, or the one Codex CLI keeps fresh in ~/.codex/auth.json.
 // Protocol: sentinel chat-requirements (sha3-512 proof of work) -> /backend-api/conversation (SSE).
+// Files: /backend-api/files (create, PUT to the returned URL, mark uploaded) and /backend-api/files/download/<id>.
 
 const fs = require('node:fs/promises');
 const os = require('node:os');
@@ -58,14 +59,14 @@ async function api(pathname, init = {}) {
     ...init,
     headers: headers({ Authorization: 'Bearer ' + await token(), ...(init.headers || {}) }),
   }).catch(error => {
-    throw Error(`${init.method || 'GET'} ${pathname} failed: ${error.cause?.message || error.message}`);
+    throw Error(`${init.method || 'GET'} ${pathname.split('?')[0]} failed: ${error.cause?.message || error.message}`);
   });
   if (!res.ok) {
     const body = (await res.text()).slice(0, 400);
     const hint = res.status === 401
       ? ' — access token expired or revoked: run `codex login` again (or refresh CHATGPT_ACCESS_TOKEN)'
       : res.status === 403 ? ' — blocked: check the account, or the sentinel headers changed' : '';
-    throw Error(`${init.method || 'GET'} ${pathname} -> ${res.status}${hint} ${body}`);
+    throw Error(`${init.method || 'GET'} ${pathname.split('?')[0]} -> ${res.status}${hint} ${body}`);
   }
   return res;
 }
@@ -148,6 +149,29 @@ async function conversation(id) {
   return res.json();
 }
 
+function filesOf(message) {
+  const out = [];
+  const title = message.metadata?.image_gen_title;
+  for (const part of message.content?.parts || []) {
+    if (!part || typeof part !== 'object' || typeof part.asset_pointer !== 'string') continue;
+    out.push({
+      id: part.asset_pointer.replace(/^[a-z-]+:\/\//, ''),
+      kind: part.content_type === 'image_asset_pointer' ? 'image' : 'file',
+      name: title ? `${title}${EXTENSION[part.mime_type] || ''}` : null,
+      mime_type: part.mime_type ?? null,
+      size: part.size_bytes ?? null,
+      width: part.width ?? null,
+      height: part.height ?? null,
+    });
+  }
+  for (const a of message.metadata?.attachments || []) {
+    const known = out.find(f => f.id === a.id);
+    if (known) known.name = a.name ?? null;
+    else out.push({ id: a.id, kind: a.width ? 'image' : 'file', name: a.name ?? null, mime_type: a.mime_type ?? a.mimeType ?? null, size: a.size ?? null, width: a.width ?? null, height: a.height ?? null });
+  }
+  return out;
+}
+
 function chain(conv) {
   const out = [];
   let node = conv?.current_node;
@@ -156,14 +180,119 @@ function chain(conv) {
   while (node && mapping[node] && !seen.has(node)) {
     seen.add(node);
     const message = mapping[node].message;
-    if (message) {
-      const parts = message.content?.parts;
+    if (message && !message.metadata?.is_visually_hidden_from_conversation) {
+      const parts = message.author?.role === 'tool' ? null : message.content?.parts;
       const text = Array.isArray(parts) ? parts.filter(p => typeof p === 'string').join('') : '';
-      out.push({ id: message.id, role: message.author?.role ?? null, text, model: message.metadata?.model_slug ?? null, time: message.create_time ?? null });
+      const files = filesOf(message);
+      if (text || files.length) out.push({ id: message.id, role: message.author?.role ?? null, text, files, model: message.metadata?.model_slug ?? null, time: message.create_time ?? null });
     }
     node = mapping[node].parent;
   }
   return out.reverse();
+}
+
+const turnOf = messages => messages.slice(messages.findLastIndex(m => m.role === 'user') + 1);
+
+// --- Files --------------------------------------------------------------------
+const MIME = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+  pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', html: 'text/html', css: 'text/css', csv: 'text/csv',
+  json: 'application/json', js: 'text/javascript', ts: 'text/plain', tsx: 'text/plain', jsx: 'text/plain', py: 'text/x-python',
+  zip: 'application/zip',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+const EXTENSION = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'application/pdf': '.pdf', 'text/plain': '.txt', 'text/csv': '.csv', 'text/html': '.html' };
+
+function imageSize(data, mime) {
+  const tag = (from, to) => data.toString('latin1', from, to);
+  let size = null;
+  if (mime === 'image/png' && data.length > 24 && tag(1, 4) === 'PNG') size = { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
+  if (mime === 'image/gif' && data.length > 10 && tag(0, 3) === 'GIF') size = { width: data.readUInt16LE(6), height: data.readUInt16LE(8) };
+  if (mime === 'image/webp' && data.length > 30 && tag(0, 4) === 'RIFF' && tag(8, 12) === 'WEBP') {
+    const kind = tag(12, 16);
+    if (kind === 'VP8 ') size = { width: data.readUInt16LE(26) & 0x3fff, height: data.readUInt16LE(28) & 0x3fff };
+    if (kind === 'VP8L') { const bits = data.readUInt32LE(21); size = { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }; }
+    if (kind === 'VP8X') size = { width: data.readUIntLE(24, 3) + 1, height: data.readUIntLE(27, 3) + 1 };
+  }
+  if (mime === 'image/jpeg' && data[0] === 0xff && data[1] === 0xd8) {
+    let at = 2;
+    while (at + 9 < data.length && data[at] === 0xff) {
+      const marker = data[at + 1];
+      if (marker === 0xff) { at += 1; continue; }
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) { size = { width: data.readUInt16BE(at + 7), height: data.readUInt16BE(at + 5) }; break; }
+      at += 2 + data.readUInt16BE(at + 2);
+    }
+  }
+  return size && size.width > 0 && size.height > 0 ? size : null;
+}
+
+const absolute = (given, what) => {
+  if (typeof given !== 'string' || !given.trim()) throw Error(`Give ${what} as an absolute path.`);
+  const full = given.startsWith('~/') ? path.join(os.homedir(), given.slice(2)) : given;
+  if (!path.isAbsolute(full)) throw Error(`Give ${what} as an absolute path, got "${given}".`);
+  return full;
+};
+
+async function upload(filePath) {
+  const file = absolute(filePath, 'the file to attach');
+  const data = await fs.readFile(file).catch(error => { throw Error(`Cannot read ${file}: ${error.code || error.message}`); });
+  const name = path.basename(file);
+  const mime = MIME[path.extname(name).slice(1).toLowerCase()] || 'application/octet-stream';
+  const size = imageSize(data, mime);
+  const created = await (await api('/backend-api/files', {
+    method: 'POST',
+    body: JSON.stringify({ file_name: name, file_size: data.length, use_case: size ? 'multimodal' : 'my_files', timezone_offset_min: -new Date().getTimezoneOffset(), reset_rate_limits: false }),
+  })).json();
+  if (created.status !== 'success' || !created.upload_url) throw Error(`ChatGPT refused the upload of ${name} (${created.status || 'no status'}).`);
+  const put = () => fetch(created.upload_url, {
+    method: 'PUT',
+    headers: { 'x-ms-blob-type': 'BlockBlob', 'x-ms-version': '2020-04-08', 'Content-Type': mime },
+    body: data,
+    signal: AbortSignal.timeout(300_000),
+  }).then(res => res.ok || Promise.reject(Error(`storage answered ${res.status}`)));
+  await put().catch(put).catch(error => { throw Error(`Upload of ${name} failed: ${error.cause?.message || error.message}`); });
+  const done = await (await api(`/backend-api/files/${created.file_id}/uploaded`, { method: 'POST', body: '{}' })).json();
+  if (done.status !== 'success') throw Error(`ChatGPT did not accept the uploaded ${name} (${done.status || 'no status'}).`);
+  return { id: created.file_id, name, size: data.length, mime_type: mime, ...size };
+}
+
+function userMessage(text, files) {
+  const images = files.filter(f => f.width);
+  const pointer = f => `${f.id.startsWith('file_') ? 'sediment' : 'file-service'}://${f.id}`;
+  const message = { id: crypto.randomUUID(), author: { role: 'user' }, content: { content_type: 'text', parts: [text] } };
+  if (images.length) {
+    message.content = {
+      content_type: 'multimodal_text',
+      parts: [...images.map(f => ({ content_type: 'image_asset_pointer', asset_pointer: pointer(f), size_bytes: f.size, width: f.width, height: f.height })), text],
+    };
+  }
+  if (files.length) {
+    message.metadata = { attachments: files.map(f => ({ id: f.id, size: f.size, name: f.name, mime_type: f.mime_type, ...(f.width ? { width: f.width, height: f.height } : {}), source: 'local' })) };
+  }
+  return message;
+}
+
+async function download({ conversationId, fileId, dir, name = null }) {
+  const folder = absolute(dir, 'the directory to save into');
+  const info = await (await api(`/backend-api/files/download/${encodeURIComponent(fileId)}?conversation_id=${conversationId}&inline=false`, { headers: { Accept: '*/*' } })).json();
+  if (!info.download_url) throw Error(`ChatGPT gave no download link for ${fileId} (${info.status || info.error_code || 'no status'}).`);
+  const url = new URL(info.download_url, BASE);
+  const res = url.origin === BASE
+    ? await api(url.pathname + url.search, { headers: { Accept: '*/*' }, signal: AbortSignal.timeout(300_000) })
+    : await fetch(url, { signal: AbortSignal.timeout(300_000) }).catch(error => { throw Error(`Download of ${fileId} failed: ${error.cause?.message || error.message}`); });
+  if (!res.ok) throw Error(`Download of ${fileId} failed: ${res.status}`);
+  const data = Buffer.from(await res.arrayBuffer());
+  const mime = (res.headers.get('content-type') || '').split(';')[0] || null;
+  const given = path.basename(String(name || info.file_name || '')).replace(/[\x00-\x1f\x7f\\/:]/g, '_').replace(/^\.+/, '');
+  const own = path.extname(given);
+  const ext = own && own.length <= 12 ? own : EXTENSION[mime] || '';
+  const stem = given.slice(0, given.length - own.length).slice(0, 80) || 'chatgpt';
+  await fs.mkdir(folder, { recursive: true });
+  const target = path.join(folder, `${stem}-${fileId.replace(/[^A-Za-z0-9_-]/g, '').slice(-6)}${ext}`);
+  await fs.writeFile(target, data);
+  return { id: fileId, path: target, name: given || null, mime_type: mime, size: data.length };
 }
 
 async function models() {
@@ -172,10 +301,12 @@ async function models() {
   return (data.models || []).map(m => ({ slug: m.slug, title: m.title, max_tokens: m.max_tokens }));
 }
 
-async function send({ text, conversationId = null, parent = null, model = 'auto', timeoutMs = 300000, onSnapshot = null }) {
+async function send({ text, files = [], conversationId = null, parent = null, model = 'auto', timeoutMs = 300000, onSnapshot = null }) {
+  const attached = [];
+  for (const file of files) attached.push(await upload(file));
   const body = {
     action: 'next',
-    messages: [{ id: crypto.randomUUID(), author: { role: 'user' }, content: { content_type: 'text', parts: [text] } }],
+    messages: [userMessage(text, attached)],
     parent_message_id: parent || crypto.randomUUID(),
     model,
     timezone_offset_min: -new Date().getTimezoneOffset(),
@@ -220,7 +351,7 @@ async function send({ text, conversationId = null, parent = null, model = 'auto'
         try { event = JSON.parse(data); } catch { continue; }
         convId = event.conversation_id || convId;
         const message = event.message;
-        const parts = message?.content?.parts;
+        const parts = message?.author?.role === 'assistant' && message.content?.content_type === 'text' ? message.content.parts : null;
         const piece = Array.isArray(parts) ? parts.filter(p => typeof p === 'string').join('') : '';
         if (piece) {
           if (ttft === null) ttft = Date.now() - started;
@@ -234,18 +365,34 @@ async function send({ text, conversationId = null, parent = null, model = 'auto'
     clearTimeout(timer);
   }
 
-  // The stream's last event is authoritative; a conversation read is cheap insurance.
+  // The conversation is authoritative: it holds the final answer and the files of this turn.
+  // A turn that still runs in the background (a slow image) keeps async_status set; wait for it.
+  let produced = [];
+  let note = null;
   if (convId) {
     try {
-      const conv = await conversation(convId);
-      const last = chain(conv).at(-1);
-      if (last?.role === 'assistant' && last.text.length >= text_.length) {
-        text_ = last.text;
-        modelSlug = last.model || modelSlug;
+      let conv = await conversation(convId);
+      while (conv.async_status && Date.now() - started < timeoutMs) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        conv = await conversation(convId);
       }
-    } catch { /* keep the streamed text */ }
+      if (conv.async_status) note = 'ChatGPT is still working on this turn (an image or a long task): read the conversation again later.';
+      const turn = turnOf(chain(conv));
+      const answer = turn.filter(m => m.role === 'assistant' && m.text).at(-1);
+      if (answer && answer.text.length >= text_.length) {
+        text_ = answer.text;
+        modelSlug = answer.model || modelSlug;
+      }
+      const own = new Set(attached.map(f => f.id));
+      produced = turn.flatMap(m => m.files).filter(f => !own.has(f.id));
+    } catch (error) {
+      note = `The answer was streamed, but the conversation could not be re-read for its final text and files: ${error.message.slice(0, 200)}`;
+    }
   }
-  return { text: text_, conversationId: convId, url: convId ? `https://chatgpt.com/c/${convId}` : null, model: modelSlug, ttftMs: ttft, totalMs: Date.now() - started };
+  return {
+    text: text_, files: produced, attached, note, conversationId: convId, url: convId ? `https://chatgpt.com/c/${convId}` : null,
+    model: modelSlug, ttftMs: ttft, totalMs: Date.now() - started,
+  };
 }
 
-module.exports = { token, api, sentinel, conversation, chain, models, send, idOf };
+module.exports = { token, api, sentinel, conversation, chain, turnOf, models, send, upload, download, idOf, absolute };

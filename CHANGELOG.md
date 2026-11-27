@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 — 2026-11-27
+
+- `chatgpt_send` attaches local images and documents (`files`) and can save what ChatGPT produced (`download_dir`).
+- New tool `chatgpt_download`: images and files of a conversation to local disk.
+- `chatgpt_read` lists the images and files of each message and no longer shows hidden and internal tool messages.
+- A send now waits for an answer that finishes in the background (a slow image) before it returns.
+
 ## 1.0.0 — 2026-11-27
 
 - First public release: a stdio MCP server with `chatgpt_send`, `chatgpt_read`, `chatgpt_models` and `chatgpt_check`.

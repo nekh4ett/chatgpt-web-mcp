@@ -1,7 +1,7 @@
 {
   "name": "chatgpt-web-mcp",
-  "version": "1.0.0",
-  "description": "MCP server for ChatGPT Web: send a prompt into your own chatgpt.com conversation from any coding agent and read the answer back.",
+  "version": "1.1.0",
+  "description": "MCP server for ChatGPT Web: send a prompt with images and files into your own chatgpt.com conversation from any coding agent, read the answer back and download the images it made.",
   "license": "MIT",
   "bin": {
     "chatgpt-web-mcp": "src/chatgpt-mcp.cjs"

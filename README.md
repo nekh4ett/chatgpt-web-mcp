@@ -1,7 +1,8 @@
 # ChatGPT Web MCP
 
-Ask ChatGPT from your coding agent. The agent sends a prompt into a conversation of **your own** chatgpt.com account
-and gets the answer back as text: no browser window, no API key, no copy and paste.
+Ask ChatGPT from your coding agent. The agent sends a prompt, with screenshots and files if needed, into a
+conversation of **your own** chatgpt.com account and gets back the answer and the images ChatGPT made: no browser
+window, no API key, no copy and paste.
 
 **Claude Code · Codex · any MCP client with stdio · Node.js 22+ · zero dependencies**
 
@@ -11,7 +12,9 @@ and gets the answer back as text: no browser window, no API key, no copy and pas
 you    › ask ChatGPT for three layout options for the settings screen, then compare them with ours
 agent  › chatgpt_send(text: "…brief…")
          → answer, https://chatgpt.com/c/…, conversation_id
-agent  › chatgpt_send(conversation: "<conversation_id>", text: "make option 2 denser")
+agent  › chatgpt_send(conversation: "<conversation_id>", text: "make option 2 denser",
+                       files: ["/abs/path/current-screen.png"], download_dir: "/abs/path/references")
+         → answer + the generated mockup saved as /abs/path/references/Settings mockup-1a2b3c.png
 ```
 
 The chat is a normal ChatGPT conversation: open the returned link in your browser and continue it there, or hand
@@ -103,8 +106,9 @@ Start a new session after registering: MCP servers load when a session starts.
 
 | Tool | Arguments | What you get |
 | --- | --- | --- |
-| `chatgpt_send` | `text`, `conversation?` (URL or id), `model?`, `timeout_seconds?` | The full answer, the chat URL, `conversation_id`, the model that answered and timings. Without `conversation` it starts a new chat. |
-| `chatgpt_read` | `conversation`, `limit?` | The last messages of a chat with roles and ids, including chats you started in the browser. |
+| `chatgpt_send` | `text`, `files?` (absolute paths), `conversation?` (URL or id), `model?`, `download_dir?`, `timeout_seconds?` | The full answer, the chat URL, `conversation_id`, the model that answered and timings, plus the images and files ChatGPT produced (saved to `download_dir` when given). Without `conversation` it starts a new chat. |
+| `chatgpt_read` | `conversation`, `limit?` | The last messages of a chat with roles and ids, and the ids of attached or generated images and files. Works for chats you started in the browser too. |
+| `chatgpt_download` | `conversation`, `file_id?`, `dir?` | Saves images and files of a chat to disk and returns the paths. Without `file_id`: everything ChatGPT produced in the latest turn. |
 | `chatgpt_models` | — | The model slugs your account can use. |
 | `chatgpt_check` | `conversation` | Confirms the chat is reachable and shows its last message. Sends nothing. |
 
@@ -131,7 +135,10 @@ no files, collects no telemetry and has no dependencies you would have to trust.
 
 - **It is your account.** Every send appears in your ChatGPT history, follows your account's data settings and
   counts against your plan's limits.
-- **Text only.** No file or image upload and no tool calling. Ask for self-contained text, Markdown or HTML.
+- **Images and files go both ways.** Attach local images (png, jpg, gif, webp: the model sees them) and documents
+  (pdf, md, txt, csv, docx and others) with `files`. Images ChatGPT generates and files attached in a chat are
+  saved to disk with `download_dir` or `chatgpt_download`. Not covered yet: files that ChatGPT writes in its code
+  sandbox (`sandbox:/…` links) and tool calling.
 - **Unofficial.** The server talks to the same backend as the ChatGPT web app and follows its handshake. When
   ChatGPT changes that handshake, sends fail with 403 until this repository is updated. There is no guarantee it
   keeps working, and automated use may be restricted by OpenAI's terms for your account: decide for yourself
