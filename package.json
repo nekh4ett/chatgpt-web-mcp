@@ -1,0 +1,28 @@
+{
+  "name": "chatgpt-web-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for ChatGPT Web: send a prompt into your own chatgpt.com conversation from any coding agent and read the answer back.",
+  "license": "MIT",
+  "bin": {
+    "chatgpt-web-mcp": "src/chatgpt-mcp.cjs"
+  },
+  "files": [
+    "src",
+    "skills",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "chatgpt",
+    "claude-code",
+    "codex"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nekh4ett/chatgpt-web-mcp.git"
+  }
+}
