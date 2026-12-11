@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- Added conversation listing, MCP task support, skill discovery and request budgets. A hold or service refusal pauses requests.
+- Added instructions for clients managed by an MCP gateway.
+
 ## 1.1.0 — 2026-11-27
 
 - `chatgpt_send` attaches local images and documents (`files`) and can save what ChatGPT produced (`download_dir`).

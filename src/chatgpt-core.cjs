@@ -4,6 +4,7 @@
 // Files: /backend-api/files (create, PUT to the returned URL, mark uploaded) and /backend-api/files/download/<id>.
 
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -53,7 +54,121 @@ function headers(extra) {
   };
 }
 
+const home = () => { try { return os.homedir() || os.tmpdir(); } catch { return os.tmpdir(); } };
+const STATE_DIR = process.env.CHATGPT_MCP_STATE_DIR
+  || path.join(process.env.XDG_STATE_HOME || path.join(home(), '.local', 'state'), 'chatgpt-web-mcp');
+const setting = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value >= 0 && process.env[name] !== undefined && process.env[name] !== '' ? value : fallback;
+};
+const LIMITS = {
+  readGapMs: setting('CHATGPT_MCP_READ_GAP_SECONDS', 1) * 1000,
+  readsPerMinute: setting('CHATGPT_MCP_READS_PER_MINUTE', 20),
+  sendGapMs: setting('CHATGPT_MCP_SEND_GAP_SECONDS', 5) * 1000,
+  sendsPerHour: setting('CHATGPT_MCP_SENDS_PER_HOUR', 40),
+  sendsPerDay: setting('CHATGPT_MCP_SENDS_PER_DAY', 300),
+  maxWaitMs: 20_000,
+  cooldownMs: 120_000,
+  cooldownMaxMs: 30 * 60_000,
+  blockedMs: 30 * 60_000,
+  blockedMaxMs: 4 * 3_600_000,
+};
+const paceFile = () => path.join(STATE_DIR, 'pace.json');
+const clock = ms => new Date(ms).toISOString().slice(11, 19) + ' UTC';
+
+let paceMemory = null;
+function paceState() {
+  let state = paceMemory;
+  if (!state) { try { state = JSON.parse(fsSync.readFileSync(paceFile(), 'utf8')); } catch { /* none yet */ } }
+  if (!state || typeof state !== 'object' || Array.isArray(state)) state = {};
+  const times = list => (Array.isArray(list) ? list.filter(Number.isFinite) : []);
+  const number = value => (Number.isFinite(value) ? value : 0);
+  return { reads: times(state.reads), sends: times(state.sends), cooldownUntil: number(state.cooldownUntil), strikes: number(state.strikes), lastStrike: number(state.lastStrike), blocked: state.blocked === true };
+}
+
+function savePace(state) {
+  paceMemory = null;
+  try {
+    fsSync.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    const temporary = `${paceFile()}.${process.pid}.tmp`;
+    fsSync.writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
+    fsSync.renameSync(temporary, paceFile());
+  } catch {
+    paceMemory = state; // a read-only folder: the limits then hold inside this process
+  }
+}
+
+class LimitError extends Error {}
+
+// The switch for the whole machine: while STATE_DIR/hold exists, no request leaves. Its text is the reason.
+const holdFile = () => process.env.CHATGPT_MCP_HOLD_FILE || path.join(STATE_DIR, 'hold');
+function held() {
+  try {
+    return fsSync.readFileSync(holdFile(), 'utf8').trim().replace(/\s+/g, ' ').slice(0, 300);
+  } catch (error) {
+    // Only a missing file means "not on hold": one that exists but cannot be read still holds.
+    return error.code === 'ENOENT' ? null : `the hold file cannot be read (${error.code || error.message})`;
+  }
+}
+
+// Throws when a request of this kind is not allowed now: a pause after 429, or a used-up budget of sends.
+// It spends nothing, so a send is checked before its files are uploaded.
+function guard(kind, state = paceState(), now = Date.now()) {
+  const reason = held();
+  if (reason !== null) throw new LimitError(`ChatGPT Web MCP is on hold on this machine${reason ? `: ${reason}` : ''}. Nothing is sent to ChatGPT until the file ${holdFile()} is removed. Continue without ChatGPT and do not work around it.`);
+  if (state.cooldownUntil > now) {
+    const left = `Every request from this machine is paused until ${clock(state.cooldownUntil)} (${Math.ceil((state.cooldownUntil - now) / 60_000)} min)`;
+    throw new LimitError(state.blocked
+      ? `ChatGPT refused a message as unusual activity (403). ${left} so the account is not restricted. Do not retry or work around it. Ask the user to open chatgpt.com in their browser and check that the account works.`
+      : `ChatGPT answered "too many requests". ${left} so the account is not flagged. Do not retry or work around it; continue without ChatGPT or wait.`);
+  }
+  if (kind !== 'send') return;
+  const sends = state.sends.filter(at => now - at < 86_400_000);
+  const hour = sends.filter(at => now - at < 3_600_000);
+  if (sends.length >= LIMITS.sendsPerDay) throw new LimitError(`The daily budget of ${LIMITS.sendsPerDay} ChatGPT messages from this machine is used up; the next one is free at ${clock(sends[0] + 86_400_000)}.`);
+  if (hour.length >= LIMITS.sendsPerHour) throw new LimitError(`The hourly budget of ${LIMITS.sendsPerHour} ChatGPT messages from this machine is used up; the next one is free at ${clock(hour[0] + 3_600_000)}. Put several questions into one message instead of sending more.`);
+}
+
+async function pace(kind) {
+  for (;;) {
+    const now = Date.now();
+    const state = paceState();
+    guard(kind, state, now);
+    const reads = state.reads.filter(at => now - at < 60_000);
+    const sends = state.sends.filter(at => now - at < 86_400_000);
+    let wait = 0;
+    if (kind === 'send') {
+      wait = (sends.at(-1) || 0) + LIMITS.sendGapMs - now;
+    } else {
+      wait = (reads.at(-1) || 0) + LIMITS.readGapMs - now;
+      if (reads.length >= LIMITS.readsPerMinute) wait = Math.max(wait, reads[reads.length - LIMITS.readsPerMinute] + 60_000 - now);
+    }
+    if (wait > LIMITS.maxWaitMs) throw new LimitError(`Too many ChatGPT requests from this machine in the last minute; the next one is allowed in ${Math.ceil(wait / 1000)} s. Stop polling: read a conversation once, when you need it.`);
+    if (wait > 0) {
+      await new Promise(resolve => setTimeout(resolve, wait));
+      continue;
+    }
+    (kind === 'send' ? sends : reads).push(now);
+    savePace({ ...state, reads, sends });
+    return;
+  }
+}
+
+// A refusal from ChatGPT pauses everybody: 429 for minutes, "unusual activity" (403 on a send) for much longer.
+// The pause doubles while refusals keep coming.
+function strike(retryAfterSeconds, blocked = false) {
+  const now = Date.now();
+  const state = paceState();
+  const [base, max, window] = blocked ? [LIMITS.blockedMs, LIMITS.blockedMaxMs, 86_400_000] : [LIMITS.cooldownMs, LIMITS.cooldownMaxMs, 3_600_000];
+  const strikes = (now - state.lastStrike < window ? state.strikes : 0) + 1;
+  const until = Math.max(state.cooldownUntil, now + Math.max((retryAfterSeconds || 0) * 1000, Math.min(max, base * 2 ** (strikes - 1))));
+  savePace({ ...state, strikes, lastStrike: now, cooldownUntil: until, blocked: blocked || (state.blocked && state.cooldownUntil > now) });
+  return until;
+}
+
 async function api(pathname, init = {}) {
+  const sending = pathname === '/backend-api/conversation' && init.method === 'POST';
+  await pace(sending ? 'send' : 'read');
   const res = await fetch(BASE + pathname, {
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     ...init,
@@ -61,6 +176,10 @@ async function api(pathname, init = {}) {
   }).catch(error => {
     throw Error(`${init.method || 'GET'} ${pathname.split('?')[0]} failed: ${error.cause?.message || error.message}`);
   });
+  if (res.status === 429 || res.status === 403) {
+    strike(Number(res.headers.get('retry-after')), res.status === 403);
+    guard('read');
+  }
   if (!res.ok) {
     const body = (await res.text()).slice(0, 400);
     const hint = res.status === 401
@@ -149,6 +268,46 @@ async function conversation(id) {
   return res.json();
 }
 
+const textOf = message => {
+  const parts = message.content?.parts;
+  return Array.isArray(parts) ? parts.filter(p => typeof p === 'string').join('') : '';
+};
+
+// Web answers refer to their sources as <Link ref="turn0news0" title="..."/>; the URLs sit in the message metadata.
+function sourcesOf(message) {
+  const found = new Map();
+  const walk = value => {
+    if (!value || typeof value !== 'object') return;
+    if (typeof value.refid === 'string' && typeof value.url === 'string') found.set(value.refid, { url: value.url.replace(/[?&]utm_source=chatgpt\.com$/, ''), title: value.title ?? null });
+    for (const child of Array.isArray(value) ? value : Object.values(value)) walk(child);
+  };
+  walk(message.metadata);
+  return found;
+}
+
+function readable(message) {
+  const sources = sourcesOf(message);
+  const used = [];
+  const text = textOf(message).replace(/<Link ref="([^"]+)"(?: title="([^"]*)")?\s*\/>/g, (_, ref, title) => {
+    const source = sources.get(ref);
+    title = (title || '').replace(/[\[\]()]/g, ' ').trim();
+    if (!source || !/^https?:\/\/[^\s()]+$/.test(source.url)) return title;
+    if (!used.some(s => s.url === source.url)) used.push({ url: source.url, title: title || source.title });
+    return `[${title || source.title || source.url}](${source.url})`;
+  });
+  // Other widgets of the web UI: a badge is plain text, an AsyncImage is a picture ChatGPT found on the web.
+  const found = Object.values(message.metadata?.model_dil_v2?.appData?.opGenui?.componentResults || {}).filter(r => r?.state?.images?.length);
+  let nth = 0;
+  const plain = text
+    .replace(/<AsyncImage\b[^<>]*\/>/g, tag => {
+      const image = found[nth++]?.state.images[0];
+      const query = /query="([^"]*)"/.exec(tag)?.[1] || 'image';
+      return image ? `![${image.title || query}](${image.original_content_url || image.content_url})` : `(image search: ${query})`;
+    })
+    .replace(/<badge\b[^<>]*>([^<]*)<\/badge>/g, '$1');
+  return { text: plain, sources: used };
+}
+
 function filesOf(message) {
   const out = [];
   const title = message.metadata?.image_gen_title;
@@ -164,6 +323,17 @@ function filesOf(message) {
       height: part.height ?? null,
     });
   }
+  if (message.author?.role === 'assistant') {
+    for (const [, linked] of textOf(message).matchAll(/sandbox:(\/[^\s)\]"'<>`*]+)/g)) {
+      const trimmed = linked.replace(/[.,;:!?]+$/, '');
+      let sandboxPath = trimmed;
+      try { sandboxPath = decodeURIComponent(trimmed); } catch { /* keep the literal path */ }
+      const id = `sandbox:${sandboxPath}`;
+      if (out.some(f => f.id === id)) continue;
+      const name = path.basename(sandboxPath);
+      out.push({ id, kind: /\.(png|jpe?g|gif|webp)$/i.test(name) ? 'image' : 'file', name, mime_type: MIME[path.extname(name).slice(1).toLowerCase()] ?? null, size: null, width: null, height: null, message_id: message.id });
+    }
+  }
   for (const a of message.metadata?.attachments || []) {
     const known = out.find(f => f.id === a.id);
     if (known) known.name = a.name ?? null;
@@ -172,23 +342,38 @@ function filesOf(message) {
   return out;
 }
 
-function chain(conv) {
+function branch(conv) {
   const out = [];
   let node = conv?.current_node;
   const mapping = conv?.mapping || {};
   const seen = new Set();
   while (node && mapping[node] && !seen.has(node)) {
     seen.add(node);
-    const message = mapping[node].message;
-    if (message && !message.metadata?.is_visually_hidden_from_conversation) {
-      const parts = message.author?.role === 'tool' ? null : message.content?.parts;
-      const text = Array.isArray(parts) ? parts.filter(p => typeof p === 'string').join('') : '';
-      const files = filesOf(message);
-      if (text || files.length) out.push({ id: message.id, role: message.author?.role ?? null, text, files, model: message.metadata?.model_slug ?? null, time: message.create_time ?? null });
-    }
+    if (mapping[node].message) out.push(mapping[node].message);
     node = mapping[node].parent;
   }
   return out.reverse();
+}
+
+function chain(conv) {
+  const out = [];
+  for (const message of branch(conv)) {
+    if (message.metadata?.is_visually_hidden_from_conversation) continue;
+    const { text, sources } = message.author?.role === 'tool' ? { text: '', sources: [] } : readable(message);
+    const files = filesOf(message);
+    if (text || files.length) out.push({ id: message.id, role: message.author?.role ?? null, text, files, ...(sources.length ? { sources } : {}), model: message.metadata?.model_slug ?? null, time: message.create_time ?? null });
+  }
+  return out;
+}
+
+// Is ChatGPT still producing the latest turn? A message in progress says yes. async_status alone does not:
+// it stays set after a turn whose stream was cut, so a finished answer or a produced file outranks it.
+function pending(conv) {
+  const all = branch(conv);
+  const turn = all.slice(all.findLastIndex(m => m.author?.role === 'user') + 1);
+  if (turn.some(m => m.status === 'in_progress')) return true;
+  if (!conv.async_status) return false;
+  return !turn.some(m => (m.author?.role === 'assistant' && m.end_turn === true) || filesOf(m).length);
 }
 
 const turnOf = messages => messages.slice(messages.findLastIndex(m => m.role === 'user') + 1);
@@ -274,9 +459,14 @@ function userMessage(text, files) {
   return message;
 }
 
-async function download({ conversationId, fileId, dir, name = null }) {
+async function download({ conversationId, fileId, dir, name = null, messageId = null }) {
   const folder = absolute(dir, 'the directory to save into');
-  const info = await (await api(`/backend-api/files/download/${encodeURIComponent(fileId)}?conversation_id=${conversationId}&inline=false`, { headers: { Accept: '*/*' } })).json();
+  const sandbox = fileId.startsWith('sandbox:') ? fileId.slice('sandbox:'.length) : null;
+  if (sandbox && !messageId) throw Error(`${fileId} needs the id of the message that links to it.`);
+  const link = sandbox
+    ? `/backend-api/conversation/${conversationId}/interpreter/download?message_id=${encodeURIComponent(messageId)}&sandbox_path=${encodeURIComponent(sandbox)}`
+    : `/backend-api/files/download/${encodeURIComponent(fileId)}?conversation_id=${conversationId}&inline=false`;
+  const info = await (await api(link, { headers: { Accept: '*/*' } })).json();
   if (!info.download_url) throw Error(`ChatGPT gave no download link for ${fileId} (${info.status || info.error_code || 'no status'}).`);
   const url = new URL(info.download_url, BASE);
   const res = url.origin === BASE
@@ -285,14 +475,28 @@ async function download({ conversationId, fileId, dir, name = null }) {
   if (!res.ok) throw Error(`Download of ${fileId} failed: ${res.status}`);
   const data = Buffer.from(await res.arrayBuffer());
   const mime = (res.headers.get('content-type') || '').split(';')[0] || null;
-  const given = path.basename(String(name || info.file_name || '')).replace(/[\x00-\x1f\x7f\\/:]/g, '_').replace(/^\.+/, '');
+  const given = path.basename(String(name || info.file_name || (sandbox ? path.basename(sandbox) : ''))).replace(/[\x00-\x1f\x7f\\/:]/g, '_').replace(/^\.+/, '');
   const own = path.extname(given);
   const ext = own && own.length <= 12 ? own : EXTENSION[mime] || '';
   const stem = given.slice(0, given.length - own.length).slice(0, 80) || 'chatgpt';
   await fs.mkdir(folder, { recursive: true });
-  const target = path.join(folder, `${stem}-${fileId.replace(/[^A-Za-z0-9_-]/g, '').slice(-6)}${ext}`);
+  const tag = sandbox ? crypto.createHash('sha256').update(`${messageId}:${sandbox}`).digest('hex').slice(0, 6) : fileId.replace(/[^A-Za-z0-9_-]/g, '').slice(-6);
+  const target = path.join(folder, `${stem}-${tag}${ext}`);
   await fs.writeFile(target, data);
   return { id: fileId, path: target, name: given || null, mime_type: mime, size: data.length };
+}
+
+async function conversations({ query = '', limit = 20 } = {}) {
+  const res = await api(query
+    ? `/backend-api/conversations/search?query=${encodeURIComponent(query)}`
+    : `/backend-api/conversations?offset=0&limit=${limit}&order=updated`, { headers: { Accept: '*/*' } });
+  const data = await res.json();
+  return (data.items || []).slice(0, limit).map(item => ({
+    id: item.id ?? item.conversation_id,
+    title: item.title ?? null,
+    updated: item.update_time ?? null,
+    ...(item.payload?.snippet ? { snippet: item.payload.snippet } : {}),
+  }));
 }
 
 async function models() {
@@ -301,7 +505,9 @@ async function models() {
   return (data.models || []).map(m => ({ slug: m.slug, title: m.title, max_tokens: m.max_tokens }));
 }
 
-async function send({ text, files = [], conversationId = null, parent = null, model = 'auto', timeoutMs = 300000, onSnapshot = null }) {
+async function send({ text, files = [], conversationId = null, parent = null, model = 'auto', timeoutMs = 300000, search = false, temporary = false, signal = null, onSnapshot = null, onConversation = null, onMessage = null }) {
+  guard('send');
+  signal?.throwIfAborted();
   const attached = [];
   for (const file of files) attached.push(await upload(file));
   const body = {
@@ -310,16 +516,17 @@ async function send({ text, files = [], conversationId = null, parent = null, mo
     parent_message_id: parent || crypto.randomUUID(),
     model,
     timezone_offset_min: -new Date().getTimezoneOffset(),
-    history_and_training_disabled: false,
+    history_and_training_disabled: temporary,
     conversation_mode: { kind: 'primary_assistant' },
     enable_message_followups: true,
-    system_hints: [],
+    system_hints: search ? ['search'] : [],
     supports_modapi: true,
     force_paragen: false,
     force_paragen_model_slug: '',
     force_rate_limit: false,
     reset_rate_limits: false,
   };
+  onMessage?.(body.messages[0].id);
   if (conversationId) body.conversation_id = conversationId;
 
   const started = Date.now();
@@ -334,7 +541,7 @@ async function send({ text, files = [], conversationId = null, parent = null, mo
       method: 'POST',
       headers: { ...(await sentinel()), Accept: 'text/event-stream' },
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     });
     const decoder = new TextDecoder();
     let buffer = '';
@@ -350,6 +557,7 @@ async function send({ text, files = [], conversationId = null, parent = null, mo
         let event;
         try { event = JSON.parse(data); } catch { continue; }
         convId = event.conversation_id || convId;
+        if (convId && !temporary) onConversation?.(convId);
         const message = event.message;
         const parts = message?.author?.role === 'assistant' && message.content?.content_type === 'text' ? message.content.parts : null;
         const piece = Array.isArray(parts) ? parts.filter(p => typeof p === 'string').join('') : '';
@@ -369,10 +577,11 @@ async function send({ text, files = [], conversationId = null, parent = null, mo
   // A turn that still runs in the background (a slow image) keeps async_status set; wait for it.
   let produced = [];
   let note = null;
+  if (temporary) convId = null;
   if (convId) {
     try {
       let conv = await conversation(convId);
-      while (conv.async_status && Date.now() - started < timeoutMs) {
+      while (!signal?.aborted && pending(conv) && Date.now() - started < timeoutMs) {
         await new Promise(resolve => setTimeout(resolve, 3000));
         conv = await conversation(convId);
       }
@@ -395,4 +604,4 @@ async function send({ text, files = [], conversationId = null, parent = null, mo
   };
 }
 
-module.exports = { token, api, sentinel, conversation, chain, turnOf, models, send, upload, download, idOf, absolute };
+module.exports = { STATE_DIR, conversations, pending, token, api, sentinel, conversation, chain, turnOf, models, send, upload, download, idOf, absolute };

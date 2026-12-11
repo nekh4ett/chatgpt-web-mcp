@@ -20,6 +20,12 @@ agent  › chatgpt_send(conversation: "<conversation_id>", text: "make option 2 
 The chat is a normal ChatGPT conversation: open the returned link in your browser and continue it there, or hand
 the agent a `https://chatgpt.com/c/…` link of a chat you started and let it read or continue that one.
 
+## Managed MCP clients
+
+When the client already has a hub gateway, register the server once in its private upstream policy. Keep only the hub entry in the client. Skip the direct registration steps below. Use FindMcp with query `chatgpt`, DescribeTools for the matching tool names, then CallTool. On a shared instance restrict the entry to the account owner. Keep server-side paths unavailable to other users.
+
+The server checks `hold` in its state directory (`CHATGPT_MCP_STATE_DIR`, by default `~/.local/state/chatgpt-web-mcp`). A 403 or 429 pauses requests. Respect the pause. Use `chatgpt_list` to locate a requested conversation. Do not retry a write without checking its outcome.
+
 ## Install with your agent
 
 Paste this into Claude Code, Codex or another coding agent:
@@ -106,9 +112,10 @@ Start a new session after registering: MCP servers load when a session starts.
 
 | Tool | Arguments | What you get |
 | --- | --- | --- |
-| `chatgpt_send` | `text`, `files?` (absolute paths), `conversation?` (URL or id), `model?`, `download_dir?`, `timeout_seconds?` | The full answer, the chat URL, `conversation_id`, the model that answered and timings, plus the images and files ChatGPT produced (saved to `download_dir` when given). Without `conversation` it starts a new chat. |
+| `chatgpt_send` | `text`, `files?` (absolute paths), `conversation?` (URL or id), `model?`, `search?`, `temporary?`, `download_dir?`, `timeout_seconds?` | The full answer, the chat URL, `conversation_id`, the model that answered and timings, plus the images and files ChatGPT produced (saved to `download_dir` when given). Without `conversation` it starts a new chat. |
 | `chatgpt_read` | `conversation`, `limit?` | The last messages of a chat with roles and ids, and the ids of attached or generated images and files. Works for chats you started in the browser too. |
 | `chatgpt_download` | `conversation`, `file_id?`, `dir?` | Saves images and files of a chat to disk and returns the paths. Without `file_id`: everything ChatGPT produced in the latest turn. |
+| `chatgpt_list` | `query?`, `limit?` | Recent conversations or title matches. |
 | `chatgpt_models` | — | The model slugs your account can use. |
 | `chatgpt_check` | `conversation` | Confirms the chat is reachable and shows its last message. Sends nothing. |
 
@@ -133,12 +140,10 @@ no files, collects no telemetry and has no dependencies you would have to trust.
 
 ## Good to know
 
-- **It is your account.** Every send appears in your ChatGPT history, follows your account's data settings and
-  counts against your plan's limits.
+- **It is your account.** Messages count against your plan. Set `temporary: true` only for a new text-only chat without history.
 - **Images and files go both ways.** Attach local images (png, jpg, gif, webp: the model sees them) and documents
   (pdf, md, txt, csv, docx and others) with `files`. Images ChatGPT generates and files attached in a chat are
-  saved to disk with `download_dir` or `chatgpt_download`. Not covered yet: files that ChatGPT writes in its code
-  sandbox (`sandbox:/…` links) and tool calling.
+  saved to disk with `download_dir` or `chatgpt_download`. This includes files linked from assistant messages with `sandbox:/…`. Set `CHATGPT_MCP_NO_SERVER_PATHS=1` to disable local attachments and downloads.
 - **Unofficial.** The server talks to the same backend as the ChatGPT web app and follows its handshake. When
   ChatGPT changes that handshake, sends fail with 403 until this repository is updated. There is no guarantee it
   keeps working, and automated use may be restricted by OpenAI's terms for your account: decide for yourself

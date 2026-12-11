@@ -5,6 +5,12 @@ description: Install, check and use ChatGPT Web MCP — a server that sends a pr
 
 # ChatGPT Web MCP
 
+## Managed MCP clients
+
+When the client already has a hub gateway, register the server once in its private upstream policy. Keep only the hub entry in the client. Skip the direct registration steps below. Use FindMcp with query `chatgpt`, DescribeTools for the matching tool names, then CallTool. On a shared instance restrict the entry to the account owner. Keep server-side paths unavailable to other users.
+
+The server checks `hold` in its state directory (`CHATGPT_MCP_STATE_DIR`, by default `~/.local/state/chatgpt-web-mcp`). A 403 or 429 pauses requests. Respect the pause. Use `chatgpt_list` to locate a requested conversation. Do not retry a write without checking its outcome.
+
 ## Install
 
 1. Check Node.js: `node --version` must print 22 or newer. If it is older or missing, tell the user and stop.
@@ -40,12 +46,11 @@ description: Install, check and use ChatGPT Web MCP — a server that sends a pr
   user started in the browser.
 - Long answers: raise `timeout_seconds` (default 300, at most 1800). If a send times out, call `chatgpt_read` before
   sending again: the message may have landed.
-- For a prototype or a document, ask for self-contained HTML or Markdown in the answer: files ChatGPT writes in
-  its code sandbox are not downloadable through these tools.
+- Use chatgpt_download for a file linked by the assistant. Respect CHATGPT_MCP_NO_SERVER_PATHS.
 
 ## Limits to tell the user about
 
-- Every send appears in their ChatGPT history and counts against their plan's limits.
+- Messages count against the plan. Use temporary only for a new text-only chat when requested.
 - Attached files and generated images stay in their ChatGPT account like anything uploaded in the browser.
 - The server follows ChatGPT Web's own handshake. If ChatGPT changes it, sends fail with 403 until the server is
   updated; `chatgpt_read` usually keeps working.
